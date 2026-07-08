@@ -274,6 +274,72 @@ static void drm_gem_shmem_test_get_pages_sgt(struct kunit *test)
 }
 
 /*
+ * Test that mmap setup does not acquire backing pages. Page acquisition happens
+ * from the fault path so mmap does not take the reservation lock while holding
+ * mmap_lock.
+ */
+static void drm_gem_shmem_test_mmap_does_not_pin_pages(struct kunit *test)
+{
+	struct drm_device *drm_dev = test->priv;
+	struct drm_gem_shmem_object *shmem;
+	struct vm_area_struct vma = {
+		.vm_flags = VM_SHARED,
+	};
+	int ret;
+
+	shmem = drm_gem_shmem_create(drm_dev, TEST_SIZE);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, shmem);
+
+	ret = kunit_add_action_or_reset(test, drm_gem_shmem_free_wrapper, shmem);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	ret = drm_gem_shmem_mmap(shmem, &vma);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	KUNIT_EXPECT_NULL(test, shmem->pages);
+	KUNIT_EXPECT_EQ(test, refcount_read(&shmem->pages_use_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&shmem->mmap_use_count), 1);
+	KUNIT_EXPECT_FALSE(test, shmem->mmap_pages_use_count);
+
+	atomic_dec(&shmem->mmap_use_count);
+}
+
+/*
+ * Test that VMA open and close only update mmap lifetime accounting. They must
+ * not acquire or put backing pages while the MM subsystem may hold mmap_lock.
+ */
+static void drm_gem_shmem_test_vm_open_close_accounting(struct kunit *test)
+{
+	struct drm_device *drm_dev = test->priv;
+	struct drm_gem_shmem_object *shmem;
+	struct vm_area_struct vma = {
+		.vm_private_data = NULL,
+	};
+	int ret;
+
+	shmem = drm_gem_shmem_create(drm_dev, TEST_SIZE);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, shmem);
+
+	ret = kunit_add_action_or_reset(test, drm_gem_shmem_free_wrapper, shmem);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	vma.vm_private_data = &shmem->base;
+	atomic_set(&shmem->mmap_use_count, 1);
+
+	drm_gem_shmem_vm_ops.open(&vma);
+	KUNIT_EXPECT_EQ(test, atomic_read(&shmem->mmap_use_count), 2);
+	KUNIT_EXPECT_NULL(test, shmem->pages);
+	KUNIT_EXPECT_EQ(test, refcount_read(&shmem->pages_use_count), 0);
+
+	drm_gem_shmem_vm_ops.close(&vma);
+	KUNIT_EXPECT_EQ(test, atomic_read(&shmem->mmap_use_count), 1);
+	KUNIT_EXPECT_NULL(test, shmem->pages);
+	KUNIT_EXPECT_EQ(test, refcount_read(&shmem->pages_use_count), 0);
+
+	atomic_dec(&shmem->mmap_use_count);
+}
+
+/*
  * Test updating the madvise state of a shmem GEM object. The test
  * case checks that the function for setting madv updates it only if
  * its current value is greater or equal than zero and returns false
@@ -378,6 +444,8 @@ static struct kunit_case drm_gem_shmem_test_cases[] = {
 	KUNIT_CASE(drm_gem_shmem_test_vmap),
 	KUNIT_CASE(drm_gem_shmem_test_get_sg_table),
 	KUNIT_CASE(drm_gem_shmem_test_get_pages_sgt),
+	KUNIT_CASE(drm_gem_shmem_test_mmap_does_not_pin_pages),
+	KUNIT_CASE(drm_gem_shmem_test_vm_open_close_accounting),
 	KUNIT_CASE(drm_gem_shmem_test_madvise),
 	KUNIT_CASE(drm_gem_shmem_test_purge),
 	{}

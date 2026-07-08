@@ -51,6 +51,8 @@ static const struct drm_gem_object_funcs drm_gem_shmem_funcs = {
 	.vm_ops = &drm_gem_shmem_vm_ops,
 };
 
+static void drm_gem_shmem_mmap_pages_release(struct work_struct *work);
+
 static int __drm_gem_shmem_init(struct drm_device *dev, struct drm_gem_shmem_object *shmem,
 				size_t size, bool private)
 {
@@ -76,6 +78,8 @@ static int __drm_gem_shmem_init(struct drm_device *dev, struct drm_gem_shmem_obj
 		goto err_release;
 
 	INIT_LIST_HEAD(&shmem->madv_list);
+	atomic_set(&shmem->mmap_use_count, 0);
+	INIT_WORK(&shmem->mmap_pages_release, drm_gem_shmem_mmap_pages_release);
 
 	if (!private) {
 		/*
@@ -199,6 +203,8 @@ void drm_gem_shmem_release(struct drm_gem_shmem_object *shmem)
 		dma_resv_lock(shmem->base.resv, NULL);
 
 		drm_WARN_ON(obj->dev, refcount_read(&shmem->vmap_use_count));
+		drm_WARN_ON(obj->dev, atomic_read(&shmem->mmap_use_count));
+		drm_WARN_ON(obj->dev, shmem->mmap_pages_use_count);
 
 		if (shmem->sgt)
 			__drm_gem_shmem_free_sgt_locked(shmem);
@@ -624,6 +630,86 @@ static vm_fault_t try_insert_pfn(struct vm_fault *vmf, unsigned int order,
 	return VM_FAULT_FALLBACK;
 }
 
+static vm_fault_t drm_gem_shmem_mmap_get_pages_locked(struct drm_gem_shmem_object *shmem)
+{
+	struct drm_gem_object *obj = &shmem->base;
+	int ret;
+
+	dma_resv_assert_held(obj->resv);
+
+	if (shmem->mmap_pages_use_count)
+		return 0;
+
+	if (shmem->madv < 0)
+		return VM_FAULT_SIGBUS;
+
+	ret = drm_gem_shmem_get_pages_locked(shmem);
+	if (ret)
+		return ret == -ENOMEM ? VM_FAULT_OOM : VM_FAULT_SIGBUS;
+
+	shmem->mmap_pages_use_count = true;
+
+	return 0;
+}
+
+static vm_fault_t drm_gem_shmem_mmap_prepare_pages(struct vm_fault *vmf,
+						   struct drm_gem_shmem_object *shmem)
+{
+	struct drm_gem_object *obj = &shmem->base;
+	vm_fault_t ret;
+	int err;
+
+	if (dma_resv_trylock(obj->resv)) {
+		if (!shmem->mmap_pages_use_count && shmem->madv >= 0 &&
+		    fault_flag_allow_retry_first(vmf->flags)) {
+			dma_resv_unlock(obj->resv);
+			goto retry;
+		}
+
+		ret = drm_gem_shmem_mmap_get_pages_locked(shmem);
+		if (ret) {
+			dma_resv_unlock(obj->resv);
+			return ret;
+		}
+
+		return 0;
+	} else if (!fault_flag_allow_retry_first(vmf->flags)) {
+		err = dma_resv_lock_interruptible(obj->resv, NULL);
+		if (err)
+			return VM_FAULT_NOPAGE;
+
+		ret = drm_gem_shmem_mmap_get_pages_locked(shmem);
+		if (ret) {
+			dma_resv_unlock(obj->resv);
+			return ret;
+		}
+
+		return 0;
+	}
+
+retry:
+	if (vmf->flags & FAULT_FLAG_RETRY_NOWAIT)
+		return VM_FAULT_RETRY;
+
+	drm_gem_object_get(obj);
+	release_fault_lock(vmf);
+
+	err = dma_resv_lock_interruptible(obj->resv, NULL);
+	if (!err) {
+		ret = drm_gem_shmem_mmap_get_pages_locked(shmem);
+		if (!ret && !atomic_read(&shmem->mmap_use_count) &&
+		    shmem->mmap_pages_use_count) {
+			shmem->mmap_pages_use_count = false;
+			drm_gem_shmem_put_pages_locked(shmem);
+		}
+		dma_resv_unlock(obj->resv);
+	}
+
+	drm_gem_object_put(obj);
+
+	return VM_FAULT_RETRY;
+}
+
 static vm_fault_t drm_gem_shmem_any_fault(struct vm_fault *vmf, unsigned int order)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -632,7 +718,6 @@ static vm_fault_t drm_gem_shmem_any_fault(struct vm_fault *vmf, unsigned int ord
 	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
 	loff_t num_pages = obj->size >> PAGE_SHIFT;
 	vm_fault_t ret = VM_FAULT_SIGBUS;
-	struct page **pages = shmem->pages;
 	pgoff_t page_offset = vmf->pgoff - vma->vm_pgoff; /* page offset within VMA */
 	struct page *page;
 	struct folio *folio;
@@ -641,13 +726,17 @@ static vm_fault_t drm_gem_shmem_any_fault(struct vm_fault *vmf, unsigned int ord
 	if (order && order != PMD_ORDER)
 		return VM_FAULT_FALLBACK;
 
-	dma_resv_lock(obj->resv, NULL);
+	if (page_offset >= num_pages)
+		return VM_FAULT_SIGBUS;
 
-	if (page_offset >= num_pages || drm_WARN_ON_ONCE(dev, !shmem->pages) ||
-	    shmem->madv < 0)
+	ret = drm_gem_shmem_mmap_prepare_pages(vmf, shmem);
+	if (ret)
+		return ret;
+
+	if (drm_WARN_ON_ONCE(dev, !shmem->pages) || shmem->madv < 0)
 		goto out;
 
-	page = pages[page_offset];
+	page = shmem->pages[page_offset];
 	if (drm_WARN_ON_ONCE(dev, !page))
 		goto out;
 	folio = page_folio(page);
@@ -669,6 +758,23 @@ static vm_fault_t drm_gem_shmem_fault(struct vm_fault *vmf)
 	return drm_gem_shmem_any_fault(vmf, 0);
 }
 
+static void drm_gem_shmem_mmap_pages_release(struct work_struct *work)
+{
+	struct drm_gem_shmem_object *shmem =
+		container_of(work, struct drm_gem_shmem_object, mmap_pages_release);
+	struct drm_gem_object *obj = &shmem->base;
+
+	dma_resv_lock(obj->resv, NULL);
+
+	if (!atomic_read(&shmem->mmap_use_count) && shmem->mmap_pages_use_count) {
+		shmem->mmap_pages_use_count = false;
+		drm_gem_shmem_put_pages_locked(shmem);
+	}
+
+	dma_resv_unlock(obj->resv);
+	drm_gem_object_put(obj);
+}
+
 static void drm_gem_shmem_vm_open(struct vm_area_struct *vma)
 {
 	struct drm_gem_object *obj = vma->vm_private_data;
@@ -676,17 +782,7 @@ static void drm_gem_shmem_vm_open(struct vm_area_struct *vma)
 
 	drm_WARN_ON(obj->dev, drm_gem_is_imported(obj));
 
-	dma_resv_lock(shmem->base.resv, NULL);
-
-	/*
-	 * We should have already pinned the pages when the buffer was first
-	 * mmap'd, vm_open() just grabs an additional reference for the new
-	 * mm the vma is getting copied into (ie. on fork()).
-	 */
-	drm_WARN_ON_ONCE(obj->dev,
-			 !refcount_inc_not_zero(&shmem->pages_use_count));
-
-	dma_resv_unlock(shmem->base.resv);
+	atomic_inc(&shmem->mmap_use_count);
 
 	drm_gem_vm_open(vma);
 }
@@ -696,9 +792,11 @@ static void drm_gem_shmem_vm_close(struct vm_area_struct *vma)
 	struct drm_gem_object *obj = vma->vm_private_data;
 	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
 
-	dma_resv_lock(shmem->base.resv, NULL);
-	drm_gem_shmem_put_pages_locked(shmem);
-	dma_resv_unlock(shmem->base.resv);
+	if (atomic_dec_and_test(&shmem->mmap_use_count)) {
+		drm_gem_object_get(obj);
+		if (!schedule_work(&shmem->mmap_pages_release))
+			drm_gem_object_put(obj);
+	}
 
 	drm_gem_vm_close(vma);
 }
@@ -756,17 +854,12 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
 	if (is_cow_mapping(vma->vm_flags))
 		return -EINVAL;
 
-	dma_resv_lock(shmem->base.resv, NULL);
-	ret = drm_gem_shmem_get_pages_locked(shmem);
-	dma_resv_unlock(shmem->base.resv);
-
-	if (ret)
-		return ret;
-
 	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	if (shmem->map_wc)
 		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+
+	atomic_inc(&shmem->mmap_use_count);
 
 	return 0;
 }
@@ -786,6 +879,8 @@ void drm_gem_shmem_print_info(const struct drm_gem_shmem_object *shmem,
 
 	drm_printf_indent(p, indent, "pages_pin_count=%u\n", refcount_read(&shmem->pages_pin_count));
 	drm_printf_indent(p, indent, "pages_use_count=%u\n", refcount_read(&shmem->pages_use_count));
+	drm_printf_indent(p, indent, "mmap_use_count=%d\n", atomic_read(&shmem->mmap_use_count));
+	drm_printf_indent(p, indent, "mmap_pages_use_count=%u\n", shmem->mmap_pages_use_count);
 	drm_printf_indent(p, indent, "vmap_use_count=%u\n", refcount_read(&shmem->vmap_use_count));
 	drm_printf_indent(p, indent, "vaddr=%p\n", shmem->vaddr);
 }

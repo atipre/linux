@@ -6,6 +6,7 @@
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
@@ -49,6 +50,28 @@ struct drm_gem_shmem_object {
 	 * allowed to be evicted and purged by memory shrinker.
 	 */
 	refcount_t pages_pin_count;
+
+	/**
+	 * @mmap_use_count:
+	 *
+	 * Number of active shmem GEM VMAs.
+	 */
+	atomic_t mmap_use_count;
+
+	/**
+	 * @mmap_pages_use_count:
+	 *
+	 * True if the mmap fault path owns one reference on @pages_use_count.
+	 * Protected by the reservation lock.
+	 */
+	bool mmap_pages_use_count;
+
+	/**
+	 * @mmap_pages_release:
+	 *
+	 * Work item for dropping the mmap page reference outside mmap_lock.
+	 */
+	struct work_struct mmap_pages_release;
 
 	/**
 	 * @madv: State for madvise
