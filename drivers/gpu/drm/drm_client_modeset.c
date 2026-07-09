@@ -24,6 +24,7 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_print.h>
+#include <drm/drm_vblank.h>
 
 #include "drm_crtc_internal.h"
 #include "drm_internal.h"
@@ -1297,7 +1298,7 @@ EXPORT_SYMBOL(drm_client_modeset_dpms);
 /**
  * drm_client_modeset_wait_for_vblank() - Wait for the next VBLANK to occur
  * @client: DRM client
- * @crtc_index: The ndex of the CRTC to wait on
+ * @crtc_index: The index of the CRTC to wait on
  *
  * Block the caller until the given CRTC has seen a VBLANK. Do nothing
  * if the CRTC is disabled. If there's another DRM master present, fail
@@ -1310,7 +1311,10 @@ int drm_client_modeset_wait_for_vblank(struct drm_client_dev *client, unsigned i
 {
 	struct drm_device *dev = client->dev;
 	struct drm_crtc *crtc;
-	int ret;
+	int ret = 0;
+
+	if (crtc_index >= dev->mode_config.num_crtc)
+		return -EINVAL;
 
 	/*
 	 * Rate-limit update frequency to vblank. If there's a DRM master
@@ -1320,21 +1324,23 @@ int drm_client_modeset_wait_for_vblank(struct drm_client_dev *client, unsigned i
 	if (!drm_master_internal_acquire(dev))
 		return -EBUSY;
 
+	mutex_lock(&client->modeset_mutex);
 	crtc = client->modesets[crtc_index].crtc;
+	mutex_unlock(&client->modeset_mutex);
 
 	/*
 	 * Only wait for a vblank event if the CRTC is enabled, otherwise
 	 * just don't do anything, not even report an error.
 	 */
-	ret = drm_crtc_vblank_get(crtc);
-	if (!ret) {
-		drm_crtc_wait_one_vblank(crtc);
-		drm_crtc_vblank_put(crtc);
-	}
+	if (crtc)
+		ret = drm_crtc_wait_one_vblank_no_warn(crtc);
+
+	if (ret != -ETIMEDOUT)
+		ret = 0;
 
 	drm_master_internal_release(dev);
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL(drm_client_modeset_wait_for_vblank);
 
