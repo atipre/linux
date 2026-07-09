@@ -1297,6 +1297,37 @@ void drm_crtc_vblank_put(struct drm_crtc *crtc)
 }
 EXPORT_SYMBOL(drm_crtc_vblank_put);
 
+static int __drm_crtc_wait_one_vblank(struct drm_crtc *crtc, bool warn)
+{
+	struct drm_device *dev = crtc->dev;
+	int pipe = drm_crtc_index(crtc);
+	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
+	int ret;
+	u64 last;
+
+	ret = drm_vblank_get(dev, pipe);
+	if (ret) {
+		if (warn)
+			drm_WARN(dev, ret, "vblank not available on crtc %i, ret=%i\n",
+				 pipe, ret);
+		return ret;
+	}
+
+	last = drm_vblank_count(dev, pipe);
+
+	ret = wait_event_timeout(vblank->queue,
+				 last != drm_vblank_count(dev, pipe) ||
+				 !READ_ONCE(vblank->enabled),
+				 msecs_to_jiffies(1000));
+
+	if (warn)
+		drm_WARN(dev, ret == 0, "vblank wait timed out on crtc %i\n", pipe);
+
+	drm_vblank_put(dev, pipe);
+
+	return ret ? 0 : -ETIMEDOUT;
+}
+
 /**
  * drm_crtc_wait_one_vblank - wait for one vblank
  * @crtc: DRM crtc
@@ -1309,30 +1340,25 @@ EXPORT_SYMBOL(drm_crtc_vblank_put);
  */
 int drm_crtc_wait_one_vblank(struct drm_crtc *crtc)
 {
-	struct drm_device *dev = crtc->dev;
-	int pipe = drm_crtc_index(crtc);
-	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
-	int ret;
-	u64 last;
-
-	ret = drm_vblank_get(dev, pipe);
-	if (drm_WARN(dev, ret, "vblank not available on crtc %i, ret=%i\n",
-		     pipe, ret))
-		return ret;
-
-	last = drm_vblank_count(dev, pipe);
-
-	ret = wait_event_timeout(vblank->queue,
-				 last != drm_vblank_count(dev, pipe),
-				 msecs_to_jiffies(1000));
-
-	drm_WARN(dev, ret == 0, "vblank wait timed out on crtc %i\n", pipe);
-
-	drm_vblank_put(dev, pipe);
-
-	return ret ? 0 : -ETIMEDOUT;
+	return __drm_crtc_wait_one_vblank(crtc, true);
 }
 EXPORT_SYMBOL(drm_crtc_wait_one_vblank);
+
+/**
+ * drm_crtc_wait_one_vblank_no_warn - wait for one vblank without warnings
+ * @crtc: DRM crtc
+ *
+ * This waits for one vblank to pass on @crtc, using the irq driver interfaces.
+ * Unlike drm_crtc_wait_one_vblank(), timeout or unavailable vblank conditions
+ * are returned as errors without emitting warnings.
+ *
+ * Returns: 0 on success, negative error on failures.
+ */
+int drm_crtc_wait_one_vblank_no_warn(struct drm_crtc *crtc)
+{
+	return __drm_crtc_wait_one_vblank(crtc, false);
+}
+EXPORT_SYMBOL(drm_crtc_wait_one_vblank_no_warn);
 
 /**
  * drm_crtc_vblank_off - disable vblank events on a CRTC
